@@ -4,7 +4,7 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zinsser::cadence_pass::CadencePass;
 use zinsser::markdown::{extract_prose_blocks, get_line_column};
-use zinsser::scoring::compute_grade;
+use zinsser::scoring::compute_grade_with_steps;
 use zinsser::user_dictionary::find_project_dictionary;
 
 const DELAYED: &str = "After a long and incredibly complicated series of cross-functional architecture review meetings in three different global regional office locations, we found the bug.";
@@ -165,7 +165,7 @@ fn calculate_score_matches_known_fixture_metrics() {
 fn computed_fixture_grades_order_slop_below_clean() {
     let grade = |name| {
         let (_, _, avg, sd, abs, sv) = fixture_metrics(name);
-        compute_grade(avg, sd, abs, sv, 0, 0, 0)
+        compute_grade_with_steps(avg, sd, abs, sv, 0, 0, 0)
     };
     assert_eq!(grade("clean_craft"), 'A');
     assert_eq!(grade("slop"), 'C');
@@ -253,19 +253,19 @@ fn scorecard_targets_match_the_grading_thresholds() {
     use zinsser::scoring::{A_MAX_ABSTRACT_PCT, A_MAX_SV_DISTANCE};
     // Exactly at the printed limit must still grade A; just over must not.
     assert_eq!(
-        compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT, 1.4, 0, 0, 0),
+        compute_grade_with_steps(6.2, 2.8, A_MAX_ABSTRACT_PCT, 1.4, 0, 0, 0),
         'A'
     );
     assert_ne!(
-        compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT + 0.1, 1.4, 0, 0, 0),
+        compute_grade_with_steps(6.2, 2.8, A_MAX_ABSTRACT_PCT + 0.1, 1.4, 0, 0, 0),
         'A'
     );
     assert_eq!(
-        compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE, 0, 0, 0),
+        compute_grade_with_steps(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE, 0, 0, 0),
         'A'
     );
     assert_ne!(
-        compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE + 0.1, 0, 0, 0),
+        compute_grade_with_steps(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE + 0.1, 0, 0, 0),
         'A'
     );
 }

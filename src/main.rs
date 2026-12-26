@@ -165,7 +165,7 @@ fn main() -> Result<()> {
             let styles = if no_vale {
                 None
             } else {
-                Some(StylePass::for_project(&path)?)
+                Some(StylePass::for_project_partial(&path)?)
             };
             // Rules only Vale can run faithfully: the built-in engine's
             // hand-offs plus any other styles named in .vale.ini.
@@ -225,7 +225,7 @@ fn main() -> Result<()> {
                     {
                         Ok(mut diags) => {
                             for d in &mut diags {
-                                (d.line, d.column) = line_index.line_column(&content, d.column);
+                                (d.line, d.column) = line_index.line_column(d.column);
                             }
                             all_diagnostics.extend(diags);
                         }
@@ -242,8 +242,7 @@ fn main() -> Result<()> {
                 for block in blocks {
                     let mut diags = cadence.check_block(&block, &path_str, &content);
                     for d in &mut diags {
-                        (d.line, d.column) =
-                            line_index.line_column(&content, block.source_offset(d.column));
+                        (d.line, d.column) = line_index.line_column(block.source_offset(d.column));
                     }
                     all_diagnostics.extend(diags);
                 }
@@ -305,7 +304,7 @@ fn main() -> Result<()> {
             for block in &blocks {
                 lint_diagnostics.extend(cadence.check_block(block, &path_str, &content));
             }
-            let styles = StylePass::for_project(&path)?;
+            let styles = StylePass::for_project_partial(&path)?;
             lint_diagnostics.extend(styles.check(&content, &path_str));
             if !styles.needs_vale.is_empty() {
                 let names: Vec<&str> = styles.needs_vale.iter().map(|(n, _)| n.as_str()).collect();
@@ -338,7 +337,7 @@ fn main() -> Result<()> {
                 .filter(|d| matches!(d.severity, Severity::Suggestion))
                 .count();
 
-            let grade = zinsser::scoring::compute_grade(
+            let grade = zinsser::scoring::compute_grade_with_steps(
                 avg_len,
                 stddev,
                 abs_pct,
@@ -362,6 +361,13 @@ fn main() -> Result<()> {
                 grade,
             };
             Reporter::print_scorecard(&score);
+            if !styles.broken_rules.is_empty() {
+                // The printed grade leaves out whatever the broken rule(s)
+                // would have found, so treat it the same as `check` already
+                // does: a broken custom rule is a failure, not a quiet
+                // partial result (round-5 bug-bash Sourcery follow-up).
+                std::process::exit(1);
+            }
         }
         Commands::Init => {
             for (relative_path, contents) in VALE_ASSETS {

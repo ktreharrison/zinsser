@@ -53,7 +53,7 @@ impl Reporter {
             "Avg Subject-Verb Distance: {:.1} (A needs <= {:.1})",
             score.avg_sv_distance, A_MAX_SV_DISTANCE
         );
-        println!("Lint Findings: {} warnings, {} errors, {} suggestions (warnings cost one letter, errors two; spelling suggestions do not affect the grade)", score.lint_warnings, score.lint_errors, score.lint_suggestions);
+        println!("Lint Findings: {} warnings, {} errors, {} suggestions (warnings cost at most one letter in total, errors two each; spelling suggestions do not affect the grade)", score.lint_warnings, score.lint_errors, score.lint_suggestions);
         println!("Overall Grade: {}", score.grade.to_string().bold().green());
         println!("--------------------------------------------\n");
     }

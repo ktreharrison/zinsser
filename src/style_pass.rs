@@ -23,6 +23,7 @@ use anyhow::{anyhow, Context, Result};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// Name of the style the bundled rules belong to.
@@ -84,6 +85,19 @@ pub struct StyleRule {
     severity: Severity,
     message: String,
     kind: Kind,
+    /// Whether this rule's own tokens/raw/swap-keys/exceptions already
+    /// contain a character `strip_invisible` would remove, meaning the
+    /// rule is written to target that character directly. Such a rule
+    /// matches against the untouched block text instead of the stripped
+    /// copy, so a custom rule explicitly aimed at invisible characters
+    /// still works (round-5 bug-bash Sourcery follow-up).
+    targets_invisible: bool,
+}
+
+/// Whether any of `items`'s raw YAML text already contains a character
+/// `strip_invisible` would remove.
+fn mentions_invisible(items: &[String]) -> bool {
+    items.iter().any(|item| MAYBE_INVISIBLE.is_match(item))
 }
 
 fn severity_of(level: Option<&str>) -> Severity {
@@ -222,7 +236,9 @@ impl StyleRule {
             }
         }
 
-        let kind = match &doc["extends"] {
+        let exception_items = strings(&doc["exceptions"], "exceptions", &name)?;
+
+        let (kind, targets_invisible) = match &doc["extends"] {
             Yaml::String(s) if s == "existence" => {
                 let tokens = strings(&doc["tokens"], "tokens", &name)?;
                 let raw = strings(&doc["raw"], "raw", &name)?;
@@ -240,11 +256,17 @@ impl StyleRule {
                     format!(r"(?:\b(?:{})\b)", alternation(&tokens))
                 };
                 let source = format!("{flag}{token_group}{}", raw.concat());
-                Kind::Existence {
-                    pattern: Regex::new(&source)
-                        .with_context(|| format!("{name}: invalid token regex"))?,
-                    exceptions: exceptions_regex(doc, ignorecase, &name)?,
-                }
+                let targets_invisible = mentions_invisible(&tokens)
+                    || mentions_invisible(&raw)
+                    || mentions_invisible(&exception_items);
+                (
+                    Kind::Existence {
+                        pattern: Regex::new(&source)
+                            .with_context(|| format!("{name}: invalid token regex"))?,
+                        exceptions: exceptions_regex(doc, ignorecase, &name)?,
+                    },
+                    targets_invisible,
+                )
             }
             Yaml::String(s) if s == "substitution" => {
                 let swap = doc["swap"]
@@ -267,12 +289,17 @@ impl StyleRule {
                 } else {
                     format!(r"{flag}\b(?:{})\b", alternation(&keys))
                 };
-                Kind::Substitution {
-                    pattern: Regex::new(&source)
-                        .with_context(|| format!("{name}: invalid swap regex"))?,
-                    exceptions: exceptions_regex(doc, ignorecase, &name)?,
-                    swaps,
-                }
+                let targets_invisible =
+                    mentions_invisible(&keys) || mentions_invisible(&exception_items);
+                (
+                    Kind::Substitution {
+                        pattern: Regex::new(&source)
+                            .with_context(|| format!("{name}: invalid swap regex"))?,
+                        exceptions: exceptions_regex(doc, ignorecase, &name)?,
+                        swaps,
+                    },
+                    targets_invisible,
+                )
             }
             Yaml::String(other) => {
                 return Ok(ParseOutcome::NeedsVale(format!("rule type `{other}`")))
@@ -290,6 +317,7 @@ impl StyleRule {
             severity,
             message,
             kind,
+            targets_invisible,
         }))
     }
 
@@ -347,46 +375,94 @@ impl StyleRule {
     }
 }
 
-/// Zero-width joining/formatting characters and Unicode combining marks.
-/// Both silently defeat `\b`-wrapped token matching: a zero-width character
-/// inside a token breaks the literal substring, and the `regex` crate's
-/// Unicode-aware `\w` class (which includes `\p{M}`, the Mark category)
+/// Zero-width/format characters (Unicode category Cf) and combining marks
+/// (category M). Both can silently defeat `\b`-wrapped token matching: a
+/// zero-width character inside a token breaks the literal substring, and
+/// the `regex` crate's Unicode-aware `\w` class (which includes `\p{M}`)
 /// means a combining mark merely touching a token also erases the `\b`
-/// boundary at the token's real edge (round-5 bug-bash #17).
-static INVISIBLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\p{M}]").unwrap());
+/// boundary at the token's real edge (round-5 bug-bash #17). Used only as a
+/// fast-path pre-check in `strip_invisible`; the per-character decision of
+/// what actually gets stripped is finer-grained, see there.
+static MAYBE_INVISIBLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Cf}\p{M}]").unwrap());
+static FORMAT_CHAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Cf}").unwrap());
+static MARK_CHAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{M}").unwrap());
+
+fn char_matches(re: &Regex, ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    re.is_match(ch.encode_utf8(&mut buf))
+}
+
+/// Whether `base` followed by `mark` composes into one real Unicode
+/// character (e.g. `'e'` + U+0301 COMBINING ACUTE ACCENT -> `'é'`), the
+/// signal that `mark` is plausibly a genuine accent rather than an
+/// adversarial insertion with no real composed form.
+fn composes(base: char, mark: char) -> bool {
+    let mut pair = String::with_capacity(base.len_utf8() + mark.len_utf8());
+    pair.push(base);
+    pair.push(mark);
+    pair.nfc().count() == 1
+}
 
 /// Strip invisible characters from `text` for style-rule matching only,
-/// returning the filtered copy plus a byte-offset map: `map[i]` is the byte
-/// offset in `text` of the character at byte offset `i` in the filtered
-/// copy (for every `i` in `0..=filtered.len()`). An empty map means nothing
-/// was stripped, so the caller can use the original offset unchanged.
-fn strip_invisible(text: &str) -> (String, Vec<usize>) {
-    if !INVISIBLE.is_match(text) {
+/// returning the filtered copy plus a sparse offset map: ascending
+/// `(filtered_offset, delta)` breakpoints, where a filtered byte offset
+/// `o`'s original-text offset is `o + delta` for the last breakpoint with
+/// `filtered_offset <= o` (0 before the first one). One breakpoint per
+/// contiguous run of stripped characters, not one entry per retained byte,
+/// so a huge block with a handful of stripped characters costs O(strips)
+/// here, not O(block size) (round-5 bug-bash Sourcery follow-up).
+///
+/// A zero-width/format character (`\p{Cf}`) is always stripped. A combining
+/// mark (`\p{M}`) is stripped only when it does *not* `compose` with the
+/// character immediately before it, and only when that character was not
+/// itself a mark kept for the same reason (so stacking a second mark on an
+/// already-accented letter is still treated as adversarial even though the
+/// first one wasn't). A mark that completes a real accented letter (a
+/// decomposed "café") is left alone: the `\p{M}`-is-`\w` behavior this
+/// function otherwise works around is exactly correct for a genuine accent
+/// (round-5 bug-bash #17, narrowed per Sourcery review of PR #23 to stop
+/// flagging legitimate accented prose as a false positive).
+fn strip_invisible(text: &str) -> (String, Vec<(usize, usize)>) {
+    if !MAYBE_INVISIBLE.is_match(text) {
         return (text.to_string(), Vec::new());
     }
     let mut filtered = String::with_capacity(text.len());
-    let mut map = Vec::with_capacity(text.len());
-    let mut last = 0;
-    for found in INVISIBLE.find_iter(text) {
-        filtered.push_str(&text[last..found.start()]);
-        map.extend(last..found.start());
-        last = found.end();
+    let mut breakpoints: Vec<(usize, usize)> = Vec::new();
+    let mut delta = 0usize;
+    let mut last_kept: Option<char> = None;
+    let mut last_kept_was_mark = false;
+
+    for ch in text.chars() {
+        let is_mark = char_matches(&MARK_CHAR, ch);
+        let keep = if char_matches(&FORMAT_CHAR, ch) {
+            false
+        } else if is_mark {
+            !last_kept_was_mark && last_kept.is_some_and(|base| composes(base, ch))
+        } else {
+            true
+        };
+
+        if keep {
+            filtered.push(ch);
+            last_kept = Some(ch);
+            last_kept_was_mark = is_mark;
+        } else {
+            delta += ch.len_utf8();
+            match breakpoints.last_mut() {
+                Some((fo, d)) if *fo == filtered.len() => *d = delta,
+                _ => breakpoints.push((filtered.len(), delta)),
+            }
+        }
     }
-    filtered.push_str(&text[last..]);
-    map.extend(last..text.len());
-    map.push(text.len());
-    (filtered, map)
+    (filtered, breakpoints)
 }
 
 /// Map a byte offset found in `strip_invisible`'s filtered text back to the
 /// original text it was filtered from.
-fn unfiltered_offset(map: &[usize], offset: usize) -> usize {
-    if map.is_empty() {
-        offset
-    } else {
-        map[offset]
-    }
+fn unfiltered_offset(breakpoints: &[(usize, usize)], offset: usize) -> usize {
+    let idx = breakpoints.partition_point(|&(fo, _)| fo <= offset);
+    let delta = if idx == 0 { 0 } else { breakpoints[idx - 1].1 };
+    offset + delta
 }
 
 /// Where the active rules came from.
@@ -494,10 +570,32 @@ impl StylePass {
         self
     }
 
+    /// Rules for the project containing `anchor`, exactly as before
+    /// round-5 bug-bash #9/#19: a malformed or unreadable rule file is a
+    /// hard error, and the whole load fails. Prefer `for_project_partial`,
+    /// which instead reports a broken file in `broken_rules` and keeps
+    /// running the rest. This strict form exists only so a library caller
+    /// written against the pre-round-5 contract, which may check only
+    /// `.is_err()`, keeps seeing a failure when a rule is broken instead of
+    /// silently getting `Ok` with a partial rule set (round-5 bug-bash
+    /// Sourcery follow-up). On a mix of broken files, this reports
+    /// whichever sorts first alphabetically, the same file round-5's own
+    /// `#19` was filed about.
+    pub fn for_project(anchor: &Path) -> Result<Self> {
+        let pass = Self::for_project_partial(anchor)?;
+        if let Some((rule, error)) = pass.broken_rules.first() {
+            anyhow::bail!("{STYLE}.{rule}: {error}");
+        }
+        Ok(pass)
+    }
+
     /// Rules for the project containing `anchor`: the project's own
     /// `<StylesPath>/Zinsser/*.yml` when its `.vale.ini` points at one,
-    /// otherwise the bundled copies.
-    pub fn for_project(anchor: &Path) -> Result<Self> {
+    /// otherwise the bundled copies. A rule file that cannot be read or
+    /// parsed is collected into `broken_rules` and skipped rather than
+    /// aborting the whole load, so every other rule, and every other pass,
+    /// still runs (round-5 bug-bash #9, #19).
+    pub fn for_project_partial(anchor: &Path) -> Result<Self> {
         let Some(config) = vale_config(anchor) else {
             return Ok(Self::bundled());
         };
@@ -513,6 +611,7 @@ impl StylePass {
         entries.sort();
         let mut outcomes = Vec::new();
         let mut natively_skipped = Vec::new();
+        let mut native_read_errors = Vec::new();
         for path in entries {
             let rule = path
                 .file_stem()
@@ -524,14 +623,23 @@ impl StylePass {
                 // never runs this file. Flag it only when its content was
                 // actually changed from the bundled default, so a project
                 // that never touched the file `zinsser init` wrote stays
-                // quiet (round-5 bug-bash #18).
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    let is_default = BUNDLED_RULES
-                        .iter()
-                        .find(|(name, _)| *name == rule)
-                        .is_some_and(|(_, bundled)| bundled.trim_end() == text.trim_end());
-                    if !is_default {
-                        natively_skipped.push(format!("{STYLE}.{rule}"));
+                // quiet (round-5 bug-bash #18). A file that cannot even be
+                // read is a real problem, not silence (round-5 bug-bash
+                // Sourcery follow-up): report it the same way an unreadable
+                // non-native rule file already is.
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let is_default = BUNDLED_RULES
+                            .iter()
+                            .find(|(name, _)| *name == rule)
+                            .is_some_and(|(_, bundled)| bundled.trim_end() == text.trim_end());
+                        if !is_default {
+                            natively_skipped.push(format!("{STYLE}.{rule}"));
+                        }
+                    }
+                    Err(error) => {
+                        native_read_errors
+                            .push((rule, format!("cannot read {}: {error}", path.display())));
                     }
                 }
                 continue;
@@ -544,7 +652,9 @@ impl StylePass {
                 });
             outcomes.push((rule, outcome));
         }
-        let (rules, needs_vale, broken_rules) = collect(outcomes);
+        let (rules, needs_vale, mut broken_rules) = collect(outcomes);
+        native_read_errors.append(&mut broken_rules);
+        let broken_rules = native_read_errors;
         Ok(Self {
             rules,
             source: RuleSource::Project(dir),
@@ -577,10 +687,23 @@ impl StylePass {
                 if level_rank(&rule.severity) < level_rank(&self.min_level) {
                     continue;
                 }
-                for (start, _matched, message, fix) in rule.matches(&filtered) {
-                    let original_start = unfiltered_offset(&offset_map, start);
+                // A rule explicitly written to target an invisible
+                // character matches the untouched text; every other rule
+                // matches the stripped copy (round-5 bug-bash Sourcery
+                // follow-up).
+                let text_to_match = if rule.targets_invisible {
+                    block.text.as_str()
+                } else {
+                    filtered.as_str()
+                };
+                for (start, _matched, message, fix) in rule.matches(text_to_match) {
+                    let original_start = if rule.targets_invisible {
+                        start
+                    } else {
+                        unfiltered_offset(&offset_map, start)
+                    };
                     let (line, column) =
-                        line_index.line_column(content, block.source_offset(original_start));
+                        line_index.line_column(block.source_offset(original_start));
                     diagnostics.push(Diagnostic {
                         file: file_path.to_string(),
                         line,
