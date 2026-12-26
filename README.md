@@ -75,7 +75,10 @@ Optional flags:
 - `--no-harper`: Skip grammar and spelling checks.
 - `--dictionary <path>`: Extra word list (one word per line) for project terms. The nearest `.zinsser/dictionary.txt` at or above the checked path is always loaded, so `zinsser check docs/` from the project root finds the file `zinsser init` created. Case variants are handled; plurals and other inflected forms need their own entries.
 
-Checks exit with status 1 when they find a warning or error.
+Checks exit with status 1 when they find a warning or error. A tool/config problem
+instead of a lint finding -- a broken custom rule file, a missing `--dictionary` file,
+input that is not valid UTF-8 -- exits with status 2, so a caller can tell "the tool
+found problems" from "the tool itself broke." `score` follows the same two codes.
 
 ### Get a Craft Scorecard
 ```bash
