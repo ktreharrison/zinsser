@@ -183,19 +183,70 @@ pub fn extract_style_blocks(content: &str) -> Vec<ProseBlock> {
     blocks
 }
 
-pub fn get_line_column(content: &str, byte_offset: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut column = 1;
-    for (idx, c) in content.char_indices() {
-        if idx >= byte_offset {
-            break;
+/// Byte offsets of every line start in some content, built once per document
+/// so repeated line/column lookups (one per diagnostic) do not each rescan
+/// from byte 0. See `LineIndex::line_column`.
+///
+/// Borrows the exact content it was built from, so a lookup only ever needs
+/// an offset: a caller cannot pass content that does not match the cached
+/// line starts, which would otherwise risk slicing at a byte offset that is
+/// not a char boundary in that mismatched content (round-5 bug-bash
+/// Sourcery follow-up).
+pub struct LineIndex<'a> {
+    content: &'a str,
+    /// `line_starts[i]` is the byte offset where line `i + 1` begins.
+    line_starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(content: &'a str) -> Self {
+        let mut line_starts = vec![0];
+        for (idx, c) in content.char_indices() {
+            if c == '\n' {
+                line_starts.push(idx + 1);
+            }
         }
-        if c == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
+        Self {
+            content,
+            line_starts,
         }
     }
-    (line, column)
+
+    /// 1-based line and character column of `byte_offset` into the content
+    /// this index was built from, identical to `get_line_column`'s result
+    /// but without rescanning from the start: a binary search finds the
+    /// line, then only that line's prefix (not the whole document) is
+    /// scanned for the character column.
+    ///
+    /// `byte_offset` need not land on a char boundary (some callers pass a
+    /// character index through what is nominally a byte offset): a offset
+    /// that falls inside a multi-byte character is treated as if that
+    /// character were fully consumed, matching the original scan's
+    /// behavior, which only ever compared a char's *start* position against
+    /// `byte_offset`.
+    pub fn line_column(&self, byte_offset: usize) -> (usize, usize) {
+        let content = self.content;
+        let byte_offset = byte_offset.min(content.len());
+        let line_idx = match self.line_starts.binary_search(&byte_offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line_idx];
+        let column = content[line_start..]
+            .char_indices()
+            .take_while(|&(idx, _)| line_start + idx < byte_offset)
+            .count()
+            + 1;
+        (line_idx + 1, column)
+    }
+}
+
+/// 1-based line and character column of `byte_offset` in `content`.
+///
+/// Building a single-use `LineIndex` for one lookup is still O(document
+/// size); callers that need this for many offsets into the same content
+/// (one per diagnostic) should build a `LineIndex` once and call
+/// `line_column` directly instead of calling this function in a loop.
+pub fn get_line_column(content: &str, byte_offset: usize) -> (usize, usize) {
+    LineIndex::new(content).line_column(byte_offset)
 }

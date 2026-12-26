@@ -94,7 +94,7 @@ Overall Grade: A
 --------------------------------------------
 ```
 
-The grade combines the rhythm metrics with the linter's own findings: prose the checker complains about cannot score an A. Warnings cost one letter grade each, errors two. Spelling findings (unknown words) never affect the grade: they mark dictionary coverage, not prose quality, and project terms belong in `.zinsser/dictionary.txt` or `--dictionary`. Other suggestion-level findings (grammar, style) cost at most one letter in total.
+The grade combines the rhythm metrics with the linter's own findings: prose the checker complains about cannot score an A. Warning findings cost at most one letter grade in total, the same cap other suggestion-level findings get (below); errors cost two letters each, uncapped. Spelling findings (unknown words) never affect the grade: they mark dictionary coverage, not prose quality, and project terms belong in `.zinsser/dictionary.txt` or `--dictionary`. Other suggestion-level findings (grammar, style) also cost at most one letter in total.
 
 The grade counts Harper, cadence and Zinsser's own style rules, all built in, so the same file scores the same with or without Vale installed. Other Vale styles a project adds do not affect the grade.
 
