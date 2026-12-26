@@ -17,6 +17,11 @@ serde_json = "1.0"
 colored = "2.1"
 anyhow = "1.0"
 regex = "1.10"
+# NFC composition, so a legitimate decomposed accent (base + combining
+# mark) is told apart from an adversarial mark with no real composed form
+# before style_pass strips invisible characters. Already in Cargo.lock
+# transitively; promoted to a direct dependency at the same locked version.
+unicode-normalization = "0.1"
 # Brill POS tagger (contextual verb detection); embeds its trained model, no
 # network. Optional because its harper-pos-utils dependency always pulls in the
 # burn ML framework, which dominates build time and binary size.
