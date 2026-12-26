@@ -61,8 +61,8 @@ fn genuinely_delayed_verb_still_flagged() {
 #[test]
 fn score_separates_bad_prose_from_good_prose() {
     // Metric profiles measured on fixtures/slop.md and fixtures/clean_craft.md.
-    let slop = compute_grade(30.2, 3.6, 4.0, 7.6, 0, 0);
-    let clean = compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0);
+    let slop = compute_grade(30.2, 3.6, 4.0, 7.6, 0, 0, 0);
+    let clean = compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0, 0);
     assert_eq!(clean, 'A');
     assert!(
         slop != 'A' && slop != 'B',
@@ -236,7 +236,7 @@ fn spelling_suggestions_do_not_sink_grade() {
     // Vocabulary findings contribute zero penalty, so the grade stays at base.
     assert_eq!(suggestion_penalty(&diags), 0);
     assert_eq!(
-        compute_grade(6.2, 2.8, 4.0, 1.4, suggestion_penalty(&diags), 0),
+        compute_grade(6.2, 2.8, 4.0, 1.4, 0, suggestion_penalty(&diags), 0),
         'A'
     );
 }
@@ -261,7 +261,7 @@ fn non_spelling_suggestions_capped_at_one_letter() {
     let flood: Vec<Diagnostic> = (0..20).map(|_| diag("Harper.Grammar")).collect();
     assert_eq!(suggestion_penalty(&flood), 1);
     assert_eq!(
-        compute_grade(6.2, 2.8, 4.0, 1.4, suggestion_penalty(&flood), 0),
+        compute_grade(6.2, 2.8, 4.0, 1.4, 0, suggestion_penalty(&flood), 0),
         'B',
         "a suggestion flood costs one letter, not a freefall"
     );

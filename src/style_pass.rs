@@ -17,11 +17,12 @@
 //! implements its one script rule (CadenceMonotony) natively, and projects
 //! that need other rule types can still run Vale; see `vale_config`.
 
-use crate::markdown::{extract_style_blocks, get_line_column};
+use crate::markdown::{extract_style_blocks, LineIndex};
 use crate::types::{Diagnostic, Severity};
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// Name of the style the bundled rules belong to.
@@ -102,20 +103,62 @@ fn case_flag(ignorecase: bool) -> &'static str {
     }
 }
 
-fn strings(value: &Yaml) -> Vec<String> {
-    value
-        .as_vec()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| match item {
-                    Yaml::String(s) => Some(s.clone()),
-                    Yaml::Integer(i) => Some(i.to_string()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Name a YAML value's type for an error message, so a type mismatch says
+/// what was actually found instead of looking identical to a missing key.
+fn yaml_type_name(value: &Yaml) -> &'static str {
+    match value {
+        Yaml::Real(_) => "a float",
+        Yaml::Integer(_) => "an integer",
+        Yaml::String(_) => "a string",
+        Yaml::Boolean(_) => "a boolean",
+        Yaml::Array(_) => "a list",
+        Yaml::Hash(_) => "a mapping",
+        Yaml::Alias(_) => "an alias",
+        Yaml::Null => "null",
+        Yaml::BadValue => "missing",
+    }
+}
+
+/// A `substitution` rule's `swap` replacement for one key: a string or
+/// integer, exactly like a token entry. A wrong-typed value used to
+/// silently become an empty string, which then reached the user directly in
+/// the printed message (round-5 bug-bash #20).
+fn swap_value(value: &Yaml, key: &str, name: &str) -> Result<String> {
+    match value {
+        Yaml::String(s) => Ok(s.clone()),
+        Yaml::Integer(i) => Ok(i.to_string()),
+        other => Err(anyhow!(
+            "{name}: swap value for {key:?} must be a string or integer, got {}",
+            yaml_type_name(other)
+        )),
+    }
+}
+
+/// Read a YAML sequence field (`tokens`, `raw`, `exceptions`). A missing key
+/// is an empty list (every caller already treats that as "none given"); a
+/// present key that is not a list, or a list entry that is not a string or
+/// integer, is an error rather than a silent drop, so a plausible mistake
+/// (an un-dashed entry, a mapping where a scalar was meant) is reported
+/// instead of quietly losing coverage.
+fn strings(value: &Yaml, field: &str, name: &str) -> Result<Vec<String>> {
+    match value {
+        Yaml::BadValue => Ok(Vec::new()),
+        Yaml::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Yaml::String(s) => Ok(s.clone()),
+                Yaml::Integer(i) => Ok(i.to_string()),
+                other => Err(anyhow!(
+                    "{name}: `{field}` entry must be a string, got {}",
+                    yaml_type_name(other)
+                )),
+            })
+            .collect(),
+        other => Err(anyhow!(
+            "{name}: `{field}` must be a list, got {}",
+            yaml_type_name(other)
+        )),
+    }
 }
 
 fn alternation(items: &[String]) -> String {
@@ -127,7 +170,7 @@ fn alternation(items: &[String]) -> String {
 }
 
 fn exceptions_regex(doc: &Yaml, ignorecase: bool, rule: &str) -> Result<Option<Regex>> {
-    let items = strings(&doc["exceptions"]);
+    let items = strings(&doc["exceptions"], "exceptions", rule)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -147,26 +190,42 @@ impl StyleRule {
         let doc = docs
             .first()
             .ok_or_else(|| anyhow!("{name}: empty rule file"))?;
-        let ignorecase = doc["ignorecase"].as_bool().unwrap_or(false);
+        let ignorecase = match &doc["ignorecase"] {
+            Yaml::BadValue => false,
+            Yaml::Boolean(b) => *b,
+            other => {
+                return Err(anyhow!(
+                    "{name}: `ignorecase` must be a boolean, got {}",
+                    yaml_type_name(other)
+                ))
+            }
+        };
         let message = doc["message"].as_str().unwrap_or("").to_string();
         let severity = severity_of(doc["level"].as_str());
         let flag = case_flag(ignorecase);
         // `nonword: true` drops Vale's \b...\b wrapping around the tokens.
         let nonword = doc["nonword"].as_bool().unwrap_or(false);
         // Only the default scope (`text`, the whole prose) is implemented.
-        if let Some(scope) = doc["scope"]
-            .as_str()
-            .or_else(|| doc["scope"].as_vec().map(|_| "a scope list"))
-        {
-            if scope != "text" {
-                return Ok(ParseOutcome::NeedsVale(format!("scope `{scope}`")));
+        // A missing key defaults to `text`, same as Vale; a present key of
+        // the wrong type is an error rather than silently running the rule
+        // unrestricted (round-5 bug-bash #20).
+        match &doc["scope"] {
+            Yaml::BadValue => {}
+            Yaml::String(scope) if scope == "text" => {}
+            Yaml::String(scope) => return Ok(ParseOutcome::NeedsVale(format!("scope `{scope}`"))),
+            Yaml::Array(_) => return Ok(ParseOutcome::NeedsVale("a scope list".to_string())),
+            other => {
+                return Err(anyhow!(
+                    "{name}: `scope` must be a string or a list, got {}",
+                    yaml_type_name(other)
+                ))
             }
         }
 
-        let kind = match doc["extends"].as_str() {
-            Some("existence") => {
-                let tokens = strings(&doc["tokens"]);
-                let raw = strings(&doc["raw"]);
+        let kind = match &doc["extends"] {
+            Yaml::String(s) if s == "existence" => {
+                let tokens = strings(&doc["tokens"], "tokens", &name)?;
+                let raw = strings(&doc["raw"], "raw", &name)?;
                 if tokens.is_empty() && raw.is_empty() {
                     return Err(anyhow!("{name}: existence rule has no tokens or raw"));
                 }
@@ -187,7 +246,7 @@ impl StyleRule {
                     exceptions: exceptions_regex(doc, ignorecase, &name)?,
                 }
             }
-            Some("substitution") => {
+            Yaml::String(s) if s == "substitution" => {
                 let swap = doc["swap"]
                     .as_hash()
                     .ok_or_else(|| anyhow!("{name}: substitution rule has no swap map"))?;
@@ -197,10 +256,7 @@ impl StyleRule {
                     let key = key
                         .as_str()
                         .ok_or_else(|| anyhow!("{name}: non-string swap key"))?;
-                    let replacement = match value {
-                        Yaml::String(s) => s.clone(),
-                        other => other.as_i64().map(|i| i.to_string()).unwrap_or_default(),
-                    };
+                    let replacement = swap_value(value, key, &name)?;
                     let anchored = Regex::new(&format!("{flag}^(?:{key})$"))
                         .with_context(|| format!("{name}: invalid swap key {key:?}"))?;
                     keys.push(key.to_string());
@@ -218,8 +274,16 @@ impl StyleRule {
                     swaps,
                 }
             }
-            Some(other) => return Ok(ParseOutcome::NeedsVale(format!("rule type `{other}`"))),
-            None => return Err(anyhow!("{name}: missing `extends`")),
+            Yaml::String(other) => {
+                return Ok(ParseOutcome::NeedsVale(format!("rule type `{other}`")))
+            }
+            Yaml::BadValue => return Err(anyhow!("{name}: missing `extends`")),
+            other => {
+                return Err(anyhow!(
+                    "{name}: `extends` must be a string, got {}",
+                    yaml_type_name(other)
+                ))
+            }
         };
         Ok(ParseOutcome::Rule(Self {
             name,
@@ -229,7 +293,8 @@ impl StyleRule {
         }))
     }
 
-    /// Matches in one block of text: (start byte, matched text, message, fix).
+    /// Matches in one block of text (already run through `strip_invisible`):
+    /// (start byte, matched text, message, fix).
     fn matches(&self, text: &str) -> Vec<(usize, String, String, Option<String>)> {
         let (pattern, exceptions) = match &self.kind {
             Kind::Existence {
@@ -282,6 +347,48 @@ impl StyleRule {
     }
 }
 
+/// Zero-width joining/formatting characters and Unicode combining marks.
+/// Both silently defeat `\b`-wrapped token matching: a zero-width character
+/// inside a token breaks the literal substring, and the `regex` crate's
+/// Unicode-aware `\w` class (which includes `\p{M}`, the Mark category)
+/// means a combining mark merely touching a token also erases the `\b`
+/// boundary at the token's real edge (round-5 bug-bash #17).
+static INVISIBLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\p{M}]").unwrap());
+
+/// Strip invisible characters from `text` for style-rule matching only,
+/// returning the filtered copy plus a byte-offset map: `map[i]` is the byte
+/// offset in `text` of the character at byte offset `i` in the filtered
+/// copy (for every `i` in `0..=filtered.len()`). An empty map means nothing
+/// was stripped, so the caller can use the original offset unchanged.
+fn strip_invisible(text: &str) -> (String, Vec<usize>) {
+    if !INVISIBLE.is_match(text) {
+        return (text.to_string(), Vec::new());
+    }
+    let mut filtered = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len());
+    let mut last = 0;
+    for found in INVISIBLE.find_iter(text) {
+        filtered.push_str(&text[last..found.start()]);
+        map.extend(last..found.start());
+        last = found.end();
+    }
+    filtered.push_str(&text[last..]);
+    map.extend(last..text.len());
+    map.push(text.len());
+    (filtered, map)
+}
+
+/// Map a byte offset found in `strip_invisible`'s filtered text back to the
+/// original text it was filtered from.
+fn unfiltered_offset(map: &[usize], offset: usize) -> usize {
+    if map.is_empty() {
+        offset
+    } else {
+        map[offset]
+    }
+}
+
 /// Where the active rules came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleSource {
@@ -300,6 +407,15 @@ pub struct StylePass {
     /// Configuration this engine does not apply (for example `Vocab`), to be
     /// reported rather than ignored.
     pub unsupported_config: Vec<String>,
+    /// Project files named after a rule Zinsser implements natively (see
+    /// `NATIVE_RULES`) whose content differs from the bundled default: the
+    /// custom content is never used, since Zinsser runs that check natively
+    /// instead of through this engine (round-5 bug-bash #18).
+    pub natively_skipped: Vec<String>,
+    /// Project rule files that failed to load: `(rule name, error)`. Every
+    /// other rule file, and every other pass, still runs; the caller decides
+    /// how to surface these (round-5 bug-bash #9, #19).
+    pub broken_rules: Vec<(String, String)>,
 }
 
 fn level_rank(severity: &Severity) -> u8 {
@@ -313,34 +429,46 @@ fn level_rank(severity: &Severity) -> u8 {
 /// A rule handed to Vale: `(Style.Rule, reason)`.
 pub type HandOff = (String, String);
 
+/// Sorts parsed rule-file outcomes into what ran, what Vale must run, and
+/// what failed to load. A broken file no longer aborts the whole batch (see
+/// `StyleRule::parse` outcomes by way of `ParseOutcome`/`Result`): every
+/// outcome is inspected, so one bad file cannot hide a sibling's error
+/// (round-5 bug-bash #9, #19).
 fn collect(
     outcomes: impl IntoIterator<Item = (String, Result<ParseOutcome>)>,
-) -> Result<(Vec<StyleRule>, Vec<HandOff>)> {
+) -> (Vec<StyleRule>, Vec<HandOff>, Vec<(String, String)>) {
     let mut rules = Vec::new();
     let mut needs_vale = Vec::new();
+    let mut broken = Vec::new();
     for (rule, outcome) in outcomes {
         if NATIVE_RULES.contains(&rule.as_str()) {
             continue;
         }
-        match outcome? {
-            ParseOutcome::Rule(parsed) => rules.push(parsed),
-            ParseOutcome::NeedsVale(reason) => needs_vale.push((format!("{STYLE}.{rule}"), reason)),
+        match outcome {
+            Ok(ParseOutcome::Rule(parsed)) => rules.push(parsed),
+            Ok(ParseOutcome::NeedsVale(reason)) => {
+                needs_vale.push((format!("{STYLE}.{rule}"), reason))
+            }
+            Err(error) => broken.push((rule, format!("{error:?}"))),
         }
     }
-    Ok((rules, needs_vale))
+    (rules, needs_vale, broken)
 }
 
 impl StylePass {
     pub fn bundled() -> Self {
-        let (rules, needs_vale) = collect(
+        let (rules, needs_vale, broken) = collect(
             BUNDLED_RULES
                 .iter()
                 .map(|(rule, yaml)| (rule.to_string(), StyleRule::parse(STYLE, rule, yaml))),
-        )
-        .expect("bundled rules are valid");
+        );
         assert!(
             needs_vale.is_empty(),
             "bundled rules must all run built in: {needs_vale:?}"
+        );
+        assert!(
+            broken.is_empty(),
+            "bundled rules must all parse: {broken:?}"
         );
         Self {
             rules,
@@ -348,6 +476,8 @@ impl StylePass {
             needs_vale,
             min_level: Severity::Suggestion,
             unsupported_config: Vec::new(),
+            natively_skipped: Vec::new(),
+            broken_rules: Vec::new(),
         }
     }
 
@@ -382,12 +512,30 @@ impl StylePass {
             .collect();
         entries.sort();
         let mut outcomes = Vec::new();
+        let mut natively_skipped = Vec::new();
         for path in entries {
             let rule = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
+            if NATIVE_RULES.contains(&rule.as_str()) {
+                // Implemented natively (see `NATIVE_RULES`): this engine
+                // never runs this file. Flag it only when its content was
+                // actually changed from the bundled default, so a project
+                // that never touched the file `zinsser init` wrote stays
+                // quiet (round-5 bug-bash #18).
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let is_default = BUNDLED_RULES
+                        .iter()
+                        .find(|(name, _)| *name == rule)
+                        .is_some_and(|(_, bundled)| bundled.trim_end() == text.trim_end());
+                    if !is_default {
+                        natively_skipped.push(format!("{STYLE}.{rule}"));
+                    }
+                }
+                continue;
+            }
             let outcome = std::fs::read_to_string(&path)
                 .with_context(|| format!("cannot read {}", path.display()))
                 .and_then(|yaml| {
@@ -396,13 +544,15 @@ impl StylePass {
                 });
             outcomes.push((rule, outcome));
         }
-        let (rules, needs_vale) = collect(outcomes)?;
+        let (rules, needs_vale, broken_rules) = collect(outcomes);
         Ok(Self {
             rules,
             source: RuleSource::Project(dir),
             needs_vale,
             min_level: Severity::Suggestion,
             unsupported_config: Vec::new(),
+            natively_skipped,
+            broken_rules,
         }
         .with_config(&config))
     }
@@ -415,13 +565,22 @@ impl StylePass {
     /// like Vale.
     pub fn check(&self, content: &str, file_path: &str) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
+        // Built once per file, not once per diagnostic (round-5 bug-bash #8).
+        let line_index = LineIndex::new(content);
         for block in extract_style_blocks(content) {
+            // Matched on a copy with invisible characters stripped, so a
+            // zero-width or combining character next to a token cannot
+            // silently defeat it (round-5 bug-bash #17); positions are
+            // mapped back to `block.text` before reporting.
+            let (filtered, offset_map) = strip_invisible(&block.text);
             for rule in &self.rules {
                 if level_rank(&rule.severity) < level_rank(&self.min_level) {
                     continue;
                 }
-                for (start, _matched, message, fix) in rule.matches(&block.text) {
-                    let (line, column) = get_line_column(content, block.source_offset(start));
+                for (start, _matched, message, fix) in rule.matches(&filtered) {
+                    let original_start = unfiltered_offset(&offset_map, start);
+                    let (line, column) =
+                        line_index.line_column(content, block.source_offset(original_start));
                     diagnostics.push(Diagnostic {
                         file: file_path.to_string(),
                         line,

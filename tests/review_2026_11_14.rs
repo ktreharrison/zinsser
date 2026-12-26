@@ -165,7 +165,7 @@ fn calculate_score_matches_known_fixture_metrics() {
 fn computed_fixture_grades_order_slop_below_clean() {
     let grade = |name| {
         let (_, _, avg, sd, abs, sv) = fixture_metrics(name);
-        compute_grade(avg, sd, abs, sv, 0, 0)
+        compute_grade(avg, sd, abs, sv, 0, 0, 0)
     };
     assert_eq!(grade("clean_craft"), 'A');
     assert_eq!(grade("slop"), 'C');
@@ -252,14 +252,20 @@ fn abstract_density_ignores_case() {
 fn scorecard_targets_match_the_grading_thresholds() {
     use zinsser::scoring::{A_MAX_ABSTRACT_PCT, A_MAX_SV_DISTANCE};
     // Exactly at the printed limit must still grade A; just over must not.
-    assert_eq!(compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT, 1.4, 0, 0), 'A');
-    assert_ne!(
-        compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT + 0.1, 1.4, 0, 0),
+    assert_eq!(
+        compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT, 1.4, 0, 0, 0),
         'A'
     );
-    assert_eq!(compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE, 0, 0), 'A');
     assert_ne!(
-        compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE + 0.1, 0, 0),
+        compute_grade(6.2, 2.8, A_MAX_ABSTRACT_PCT + 0.1, 1.4, 0, 0, 0),
+        'A'
+    );
+    assert_eq!(
+        compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE, 0, 0, 0),
+        'A'
+    );
+    assert_ne!(
+        compute_grade(6.2, 2.8, 4.0, A_MAX_SV_DISTANCE + 0.1, 0, 0, 0),
         'A'
     );
 }

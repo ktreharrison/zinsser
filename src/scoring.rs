@@ -32,15 +32,21 @@ pub const A_MAX_AVG_LEN: f64 = 25.0;
 ///
 /// The base grade comes from the rhythm metrics (sentence-length variation,
 /// abstraction density, subject-verb distance, average length). Lint findings
-/// then pull the grade down: every warning costs one letter, every error two.
-/// This keeps the grade honest about problems the checker itself reports,
-/// instead of scoring prose the linter simultaneously complains about.
+/// then pull the grade down: real `Warning`-severity findings cost at most
+/// one letter in total (the same protection `suggestion_penalty` already
+/// gives non-spelling suggestions, passed in here as `suggestion_steps`), and
+/// every error costs two letters, uncapped. Capping warnings keeps a long,
+/// otherwise rhythmically excellent document from being indistinguishable
+/// from genuinely bad prose the moment it is long enough to contain a
+/// handful of ordinary findings; errors stay uncapped as the more severe
+/// signal.
 pub fn compute_grade(
     avg_len: f64,
     stddev: f64,
     abs_pct: f64,
     avg_sv: f64,
     warnings: usize,
+    suggestion_steps: usize,
     errors: usize,
 ) -> char {
     let base = if (stddev >= A_MIN_STDDEV
@@ -62,7 +68,7 @@ pub fn compute_grade(
         'F'
     };
 
-    downgrade(base, warnings + 2 * errors)
+    downgrade(base, warnings.min(1) + suggestion_steps.min(1) + 2 * errors)
 }
 
 fn downgrade(grade: char, steps: usize) -> char {
@@ -85,29 +91,44 @@ mod tests {
     #[test]
     fn clean_short_prose_grades_a() {
         // Mirrors fixtures/clean_craft.md
-        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0), 'A');
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0, 0), 'A');
     }
 
     #[test]
     fn bloated_prose_cannot_grade_b() {
         // Mirrors fixtures/slop.md: long sentences, high S-V distance.
-        assert_eq!(compute_grade(30.2, 3.6, 4.0, 7.6, 0, 0), 'C');
+        assert_eq!(compute_grade(30.2, 3.6, 4.0, 7.6, 0, 0, 0), 'C');
     }
 
     #[test]
-    fn lint_warnings_pull_grade_down() {
-        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 1, 0), 'B');
-        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 2, 0), 'C');
-        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 3, 0), 'F');
+    fn lint_warnings_pull_grade_down_by_at_most_one_letter() {
+        // A single real warning still costs its one letter...
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 1, 0, 0), 'B');
+        // ...and so does a whole handful of them: a rhythmically excellent
+        // document with several ordinary findings must not collapse past
+        // one letter, the same protection `suggestion_penalty` already has
+        // (round-5 bug-bash #13).
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 2, 0, 0), 'B');
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 50, 0, 0), 'B');
     }
 
     #[test]
-    fn lint_errors_cost_double() {
-        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 1), 'C');
+    fn suggestion_steps_are_capped_independently_of_warnings() {
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 1, 0), 'B');
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 50, 0), 'B');
+        // Both caps apply at once: one step from warnings, one from
+        // suggestions, same as today when each was already at its own cap.
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 1, 1, 0), 'C');
+    }
+
+    #[test]
+    fn lint_errors_cost_double_and_are_not_capped() {
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0, 1), 'C');
+        assert_eq!(compute_grade(6.2, 2.8, 4.0, 1.4, 0, 0, 2), 'F');
     }
 
     #[test]
     fn broken_metrics_fail() {
-        assert_eq!(compute_grade(50.0, 0.5, 15.0, 20.0, 0, 0), 'F');
+        assert_eq!(compute_grade(50.0, 0.5, 15.0, 20.0, 0, 0, 0), 'F');
     }
 }

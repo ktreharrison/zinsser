@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zinsser::cadence_pass::CadencePass;
 use zinsser::harper_pass::HarperPass;
-use zinsser::markdown::{extract_prose_blocks, get_line_column};
+use zinsser::markdown::{extract_prose_blocks, LineIndex};
 use zinsser::reporter::Reporter;
 use zinsser::style_pass::{vale_config, StylePass};
 use zinsser::types::{Diagnostic, DocumentScore, Severity};
@@ -25,12 +25,14 @@ struct Cli {
 enum Commands {
     /// Check a file or recursively check a directory, skipping .git, target, and node_modules
     Check {
+        /// Markdown file, or directory to check recursively.
         path: PathBuf,
         #[arg(long)]
         format: Option<String>,
         /// Skip Zinsser's style rules and any external Vale pass.
         #[arg(long, alias = "no-styles")]
         no_vale: bool,
+        /// Skip grammar and spelling checks.
         #[arg(long)]
         no_harper: bool,
         /// Extra dictionary file (one word per line). `.zinsser/dictionary.txt` is always loaded when present.
@@ -176,9 +178,22 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             let mut external_vale =
                 !no_vale && (!needs_vale.is_empty() || !external_styles.is_empty());
+            let mut pass_failed = false;
             if let Some(styles) = &styles {
                 for note in &styles.unsupported_config {
                     eprintln!("Note: built-in style rules do not apply {note}.");
+                }
+                if !styles.natively_skipped.is_empty() {
+                    eprintln!(
+                        "Note: implemented natively, so the project's own rule file is not used: {}.",
+                        styles.natively_skipped.join(", ")
+                    );
+                }
+                for (rule, error) in &styles.broken_rules {
+                    eprintln!(
+                        "Error: Zinsser.{rule} could not be loaded and was skipped (the rest of the check still ran): {error}"
+                    );
+                    pass_failed = true;
                 }
             }
             if external_vale && !ValeRunner::available() {
@@ -194,12 +209,15 @@ fn main() -> Result<()> {
                 );
             }
             let files = collect_markdown_files(path)?;
-            let mut pass_failed = false;
             let mut all_diagnostics = Vec::new();
 
             for file_path in files {
                 let content = std::fs::read_to_string(&file_path)?;
                 let path_str = file_path.to_string_lossy();
+                // Built once per file: every diagnostic below looks up its
+                // line/column through this instead of rescanning `content`
+                // from byte 0 each time (see `LineIndex`).
+                let line_index = LineIndex::new(&content);
 
                 // 1. Harper Pass
                 if !no_harper {
@@ -207,7 +225,7 @@ fn main() -> Result<()> {
                     {
                         Ok(mut diags) => {
                             for d in &mut diags {
-                                (d.line, d.column) = get_line_column(&content, d.column);
+                                (d.line, d.column) = line_index.line_column(&content, d.column);
                             }
                             all_diagnostics.extend(diags);
                         }
@@ -225,7 +243,7 @@ fn main() -> Result<()> {
                     let mut diags = cadence.check_block(&block, &path_str, &content);
                     for d in &mut diags {
                         (d.line, d.column) =
-                            get_line_column(&content, block.source_offset(d.column));
+                            line_index.line_column(&content, block.source_offset(d.column));
                     }
                     all_diagnostics.extend(diags);
                 }
@@ -296,6 +314,17 @@ fn main() -> Result<()> {
                     names.join(", ")
                 );
             }
+            if !styles.natively_skipped.is_empty() {
+                eprintln!(
+                    "Note: implemented natively, so the project's own rule file is not used: {}.",
+                    styles.natively_skipped.join(", ")
+                );
+            }
+            for (rule, error) in &styles.broken_rules {
+                eprintln!(
+                    "Error: Zinsser.{rule} could not be loaded and was skipped (the rest of the score still ran): {error}"
+                );
+            }
             let lint_warnings = lint_diagnostics
                 .iter()
                 .filter(|d| matches!(d.severity, Severity::Warning))
@@ -314,7 +343,8 @@ fn main() -> Result<()> {
                 stddev,
                 abs_pct,
                 avg_sv,
-                lint_warnings + zinsser::scoring::suggestion_penalty(&lint_diagnostics),
+                lint_warnings,
+                zinsser::scoring::suggestion_penalty(&lint_diagnostics),
                 lint_errors,
             );
 

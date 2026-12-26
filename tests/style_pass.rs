@@ -150,8 +150,10 @@ fn project_rule_files_replace_the_bundled_ones() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A broken rule file is reported, not fatal: the rest of the project's
+/// rules, and every other pass, still run (round-5 bug-bash #9, #19).
 #[test]
-fn invalid_project_rule_is_an_error() {
+fn invalid_project_rule_is_reported_but_does_not_block_the_rest() {
     let root = temp_project("invalid");
     std::fs::write(root.join(".vale.ini"), "StylesPath = styles\n").unwrap();
     std::fs::write(
@@ -159,10 +161,53 @@ fn invalid_project_rule_is_an_error() {
         "extends: existence\nmessage: x\ntokens:\n  - '(unclosed'\n",
     )
     .unwrap();
-    let error = StylePass::for_project(&root)
-        .err()
-        .expect("invalid regex must fail");
-    assert!(format!("{error:#}").contains("Bad.yml"), "{error:#}");
+    std::fs::write(
+        root.join("styles/Zinsser/Good.yml"),
+        "extends: existence\nmessage: \"Avoid '%s'.\"\nlevel: error\nignorecase: true\ntokens:\n  - widget\n",
+    )
+    .unwrap();
+    let pass = StylePass::for_project(&root).expect("a broken rule file must not abort the rest");
+    assert_eq!(pass.rule_names(), ["Zinsser.Good"]);
+    assert_eq!(pass.broken_rules.len(), 1, "{:?}", pass.broken_rules);
+    assert_eq!(pass.broken_rules[0].0, "Bad");
+    assert!(
+        pass.broken_rules[0].1.contains("Bad.yml"),
+        "{:?}",
+        pass.broken_rules[0]
+    );
+    let diags = pass.check("The Widget works.\n", "a.md");
+    assert_eq!(diags.len(), 1, "the valid sibling rule must still run");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Several broken rule files at once are all reported, not just whichever
+/// sorts first alphabetically (round-5 bug-bash #19).
+#[test]
+fn multiple_invalid_project_rules_are_all_reported() {
+    let root = temp_project("multi-invalid");
+    std::fs::write(root.join(".vale.ini"), "StylesPath = styles\n").unwrap();
+    std::fs::write(
+        root.join("styles/Zinsser/AAA_BadSyntax.yml"),
+        "this: [is, not, valid: yaml structure }}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("styles/Zinsser/BBB_MissingExtends.yml"),
+        "message: x\nlevel: warning\ntokens:\n  - foo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("styles/Zinsser/CCC_BadRegex.yml"),
+        "extends: existence\nmessage: x\ntokens:\n  - 'unbalanced(paren'\n",
+    )
+    .unwrap();
+    let pass = StylePass::for_project(&root).expect("broken rule files must not abort the run");
+    let mut broken: Vec<&str> = pass.broken_rules.iter().map(|(r, _)| r.as_str()).collect();
+    broken.sort();
+    assert_eq!(
+        broken,
+        ["AAA_BadSyntax", "BBB_MissingExtends", "CCC_BadRegex"]
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -202,6 +247,154 @@ fn builtin_engine_matches_live_vale_when_installed() {
         .map(|a| (a.0, a.1, a.2, a.3, a.6))
         .collect();
     assert_eq!(ours, live, "built-in engine and live Vale disagree");
+}
+
+/// A zero-width or combining character next to a flagged word must not
+/// defeat detection (round-5 bug-bash #17).
+#[test]
+fn invisible_unicode_characters_do_not_defeat_matching() {
+    let pass = StylePass::bundled();
+    let cases = [
+        ("we must leverage this quarter.", "control"),
+        ("we must \u{0301}leverage this quarter.", "combining mark before"),
+        ("we must leverage\u{0301} this quarter.", "combining mark after"),
+        ("we must \u{200b}leverage this quarter.", "zero-width before"),
+        ("we must leverage\u{200b} this quarter.", "zero-width after"),
+        ("we must lever\u{200b}age this quarter.", "zero-width inside"),
+        (
+            "we must l\u{0301}e\u{0301}v\u{0301}e\u{0301}r\u{0301}a\u{0301}g\u{0301}e\u{0301} this quarter.",
+            "a combining mark on every letter",
+        ),
+    ];
+    for (text, label) in cases {
+        let diags = pass.check(text, "a.md");
+        assert!(
+            diags.iter().any(|d| d.rule_id == "Zinsser.Clutter"),
+            "{label}: expected Zinsser.Clutter on {text:?}, got {diags:?}"
+        );
+    }
+}
+
+/// The position reported for a match that needed stripping still lands on a
+/// real character of the original (unstripped) block text.
+#[test]
+fn invisible_unicode_match_position_stays_in_bounds() {
+    let pass = StylePass::bundled();
+    let text = "We must lever\u{200b}age our core work.";
+    let diags = pass.check(text, "a.md");
+    let hit = diags
+        .iter()
+        .find(|d| d.rule_id == "Zinsser.Clutter")
+        .expect("leverage must still be flagged");
+    // Column is 1-based and character-counted; must point inside the line,
+    // not past its end (which would mean the offset map was wrong).
+    assert!(hit.column >= 1 && hit.column <= text.chars().count());
+}
+
+/// A project file named after a natively-implemented rule (see
+/// `NATIVE_RULES`) is silently dropped either way, but is only reported when
+/// its content was actually changed from the bundled default: a project
+/// that never touched the `zinsser init`-installed file stays quiet (round-5
+/// bug-bash #18).
+#[test]
+fn customized_native_rule_file_is_reported_as_skipped() {
+    let root = temp_project("native-rule");
+    std::fs::write(root.join(".vale.ini"), "StylesPath = styles\n").unwrap();
+    std::fs::write(
+        root.join("styles/Zinsser/CadenceMonotony.yml"),
+        "extends: existence\nlevel: error\nignorecase: true\nmessage: \"custom override fired: '%s'\"\ntokens:\n  - zzz_custom_cadence_override_canary_zzz\n",
+    )
+    .unwrap();
+    let pass = StylePass::for_project(&root).unwrap();
+    assert_eq!(pass.natively_skipped, ["Zinsser.CadenceMonotony"]);
+    // And the custom content really is never used, matching the project's
+    // own bundled behavior: no rule named Zinsser.CadenceMonotony exists.
+    assert!(!pass.rule_names().contains(&"Zinsser.CadenceMonotony"));
+    let diags = pass.check(
+        "Canary line: zzz_custom_cadence_override_canary_zzz should not fire.\n",
+        "a.md",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn untouched_native_rule_file_is_not_reported() {
+    let root = temp_project("native-rule-untouched");
+    std::fs::write(root.join(".vale.ini"), "StylesPath = styles\n").unwrap();
+    // The exact bytes `zinsser init` would have installed.
+    std::fs::write(
+        root.join("styles/Zinsser/CadenceMonotony.yml"),
+        include_str!("../styles/Zinsser/CadenceMonotony.yml"),
+    )
+    .unwrap();
+    let pass = StylePass::for_project(&root).unwrap();
+    assert!(
+        pass.natively_skipped.is_empty(),
+        "{:?}",
+        pass.natively_skipped
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `StyleRule::parse` must error on a wrong-typed field instead of silently
+/// coercing it to a default (round-5 bug-bash #20).
+#[test]
+fn wrong_typed_fields_are_rejected_not_silently_coerced() {
+    use zinsser::style_pass::StyleRule;
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "extends as a list reports a type error, not a misleading `missing extends`",
+            "extends: [existence]\nlevel: warning\nmessage: x\ntokens: [a]\n",
+            "must be a string",
+        ),
+        (
+            "ignorecase as a quoted string is rejected",
+            "extends: existence\nignorecase: \"true\"\nmessage: x\ntokens: [a]\n",
+            "ignorecase",
+        ),
+        (
+            "a non-string tokens entry is rejected",
+            "extends: existence\nmessage: x\ntokens:\n  - a\n  - nested: mistake\n",
+            "tokens",
+        ),
+        (
+            "a non-string/integer swap value is rejected",
+            "extends: substitution\nmessage: x\nswap:\n  weirdword: null\n",
+            "swap",
+        ),
+        (
+            "a wrong-typed scope is rejected, not silently unrestricted",
+            "extends: existence\nmessage: x\nscope: 42\ntokens: [a]\n",
+            "scope",
+        ),
+    ];
+    for (label, yaml, expect_substring) in cases {
+        let error = StyleRule::parse("Zinsser", "Probe", yaml)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected an error, got Ok"));
+        let text = format!("{error:#}");
+        assert!(
+            text.to_lowercase()
+                .contains(&expect_substring.to_lowercase()),
+            "{label}: error {text:?} does not mention {expect_substring:?}"
+        );
+    }
+}
+
+/// The identical rule with a real boolean, instead of a quoted string,
+/// still parses and still keeps the name the author gave it (the type error
+/// case above is new; the correctly-typed case must be unaffected).
+#[test]
+fn correctly_typed_ignorecase_is_unaffected() {
+    use zinsser::style_pass::{ParseOutcome, StyleRule};
+    let yaml =
+        "extends: existence\nignorecase: true\nmessage: \"hit: '%s'\"\ntokens: [SpecialJargon]\n";
+    let ParseOutcome::Rule(rule) = StyleRule::parse("Zinsser", "Probe", yaml).unwrap() else {
+        panic!("expected a Rule outcome");
+    };
+    assert_eq!(rule.name, "Zinsser.Probe");
 }
 
 /// Copy `tests/style_corpus/project` to a temp dir with the given
