@@ -19,4 +19,7 @@ exceptions:
   # "several of the/its/these/those X" points at an already-named, specific
   # set rather than a vague quantity. The token above captures the "of ..."
   # phrase when present so this exception has it to test.
+  #
+  # shortcut: same Unicode-vs-ASCII `\s` gap noted in Hedging.yml's
+  # `rather` exception applies here too; see that comment.
   - 'several\s+of\s+(?:the|its|these|those)$'
