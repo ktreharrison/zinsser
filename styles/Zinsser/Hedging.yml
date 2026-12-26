@@ -16,5 +16,11 @@ tokens:
   - essentially
   - basically
   - quite
-  - rather
+  - rather(?:\s+than\b)?
   - somewhat
+exceptions:
+  # "rather than" is a contrastive construction ("X rather than Y"), not a
+  # hedge. The token above captures "than" when it follows so this exception
+  # has the full phrase to test, the same way PassiveVoice.yml's exceptions
+  # test its own wider tokens rather than a single word.
+  - 'rather\s+than$'

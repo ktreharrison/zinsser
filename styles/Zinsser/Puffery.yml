@@ -34,6 +34,8 @@ tokens:
   - meticulously
   - commendable
   - catalyst
+  - catalyz(?:e|es|ed|ing)
+  - core competenc(?:y|ies)
   - bolster
   - augment
   - demystify

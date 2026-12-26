@@ -5,7 +5,7 @@ ignorecase: true
 tokens:
   - various
   - numerous
-  - several
+  - several(?:\s+of\s+(?:the|its|these|those)\b)?
   - a number of
   - many people
   - experts say
@@ -15,3 +15,8 @@ tokens:
   - substantially
   - exponentially
   - vastly
+exceptions:
+  # "several of the/its/these/those X" points at an already-named, specific
+  # set rather than a vague quantity. The token above captures the "of ..."
+  # phrase when present so this exception has it to test.
+  - 'several\s+of\s+(?:the|its|these|those)$'

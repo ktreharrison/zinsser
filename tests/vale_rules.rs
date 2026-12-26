@@ -78,3 +78,76 @@ fn builtin_passive_voice_matches_the_vale_expectation() {
         );
     }
 }
+
+/// Runs with or without Vale installed.
+fn rule_hits(rule: &str, text: &str) -> Vec<String> {
+    zinsser::style_pass::StylePass::bundled()
+        .check(text, "t.md")
+        .into_iter()
+        .filter(|d| d.rule_id == rule)
+        .map(|d| d.message)
+        .collect()
+}
+
+#[test]
+fn puffery_catches_core_competencies_and_catalyze_but_leaves_common_tech_words_alone() {
+    // #12: the issue's own repro words, newly covered.
+    let hits = rule_hits(
+        "Zinsser.Puffery",
+        "We must leverage our core competencies. This change is poised to catalyze \
+         a revolution in how we ship.\n",
+    );
+    assert!(
+        hits.iter().any(|m| m.contains("'core competencies'")),
+        "{hits:#?}"
+    );
+    assert!(hits.iter().any(|m| m.contains("'catalyze'")), "{hits:#?}");
+
+    // "robust"/"scalable"/"seamless" stay off the list: the issue itself
+    // flags them as needing false-positive review (common in ordinary
+    // technical writing), so they were deliberately left out.
+    let left_out = rule_hits(
+        "Zinsser.Puffery",
+        "The API is robust and scalable, with a seamless upgrade path.\n",
+    );
+    assert!(left_out.is_empty(), "{left_out:#?}");
+}
+
+#[test]
+fn hedging_flags_bare_rather_but_not_contrastive_rather_than() {
+    // #14: "rather than" is a contrastive construction, not a hedge.
+    let kept = rule_hits(
+        "Zinsser.Hedging",
+        "We read `AppConfig::default()` rather than guessing.\n",
+    );
+    assert!(kept.is_empty(), "{kept:#?}");
+
+    // Bare "rather" used as a hedge still flags.
+    let flagged = rule_hits("Zinsser.Hedging", "This design is rather difficult.\n");
+    assert!(
+        flagged.iter().any(|m| m.contains("'rather'")),
+        "{flagged:#?}"
+    );
+}
+
+#[test]
+fn weasel_words_flags_bare_several_but_not_several_of_a_named_set() {
+    // #14: "several of its/the/these/those X" names a specific referent.
+    let kept = rule_hits(
+        "Zinsser.WeaselWords",
+        "The regex has no word boundaries on several of its alternatives.\n",
+    );
+    assert!(kept.is_empty(), "{kept:#?}");
+
+    // Bare "several" used as a vague quantifier still flags.
+    let flagged = rule_hits(
+        "Zinsser.WeaselWords",
+        "Several bugs were found during the review.\n",
+    );
+    assert!(
+        flagged
+            .iter()
+            .any(|m| m.to_lowercase().contains("'several'")),
+        "{flagged:#?}"
+    );
+}
