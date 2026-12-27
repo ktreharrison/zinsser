@@ -146,7 +146,26 @@ fn collect_markdown_files(path: PathBuf) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn main() -> Result<()> {
+/// `check`/`score` exit 1 when the only problem is a real lint finding
+/// (a warning or error), matching the README's documented contract.
+const EXIT_LINT_ISSUES: i32 = 1;
+/// A broken custom rule file, a Harper or Vale pass that could not run, or
+/// any other `?`-propagated setup failure (bad UTF-8, a missing
+/// `--dictionary` file) is a tool/config problem, not a lint finding, so it
+/// gets its own exit code instead of sharing code 1 with real findings (#9).
+const EXIT_TOOL_ERROR: i32 = 2;
+
+fn main() {
+    if let Err(error) = run() {
+        // Same message shape the default `Result`-returning `main` would
+        // print (anyhow's `Debug` chain renders identically), but under
+        // its own exit code rather than code 1.
+        eprintln!("Error: {error:?}");
+        std::process::exit(EXIT_TOOL_ERROR);
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -211,8 +230,8 @@ fn main() -> Result<()> {
             let files = collect_markdown_files(path)?;
             let mut all_diagnostics = Vec::new();
 
-            for file_path in files {
-                let content = std::fs::read_to_string(&file_path)?;
+            for file_path in &files {
+                let content = std::fs::read_to_string(file_path)?;
                 let path_str = file_path.to_string_lossy();
                 // Built once per file: every diagnostic below looks up its
                 // line/column through this instead of rescanning `content`
@@ -247,17 +266,25 @@ fn main() -> Result<()> {
                     all_diagnostics.extend(diags);
                 }
 
-                // 3. Style rules (built in), then other Vale styles if any.
+                // 3. Style rules (built in).
                 if let Some(styles) = &styles {
                     all_diagnostics.extend(styles.check(&content, &path_str));
                 }
-                if external_vale {
-                    match ValeRunner::run(&path_str, &needs_vale) {
-                        Ok(diags) => all_diagnostics.extend(diags),
-                        Err(e) => {
-                            pass_failed = true;
-                            eprintln!("Vale pass failed for {}: {}", path_str, e);
-                        }
+            }
+
+            // 4. Other Vale styles, if any. One batched call (chunked, see
+            // `ValeRunner::run`) for every file in this check, not one
+            // process per file (#16).
+            if external_vale {
+                let vale_paths: Vec<String> = files
+                    .iter()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .collect();
+                match ValeRunner::run(&vale_paths, &needs_vale) {
+                    Ok(diags) => all_diagnostics.extend(diags),
+                    Err(e) => {
+                        pass_failed = true;
+                        eprintln!("Vale pass failed: {e}");
                     }
                 }
             }
@@ -275,12 +302,17 @@ fn main() -> Result<()> {
                 Reporter::print_diagnostics(&all_diagnostics);
             }
 
-            if pass_failed
-                || all_diagnostics
-                    .iter()
-                    .any(|d| matches!(d.severity, Severity::Error | Severity::Warning))
+            // A tool/config failure is reported under its own exit code, so
+            // a caller can tell "the tool broke" from "the tool ran and
+            // found issues" (#9), instead of both sharing code 1.
+            if pass_failed {
+                std::process::exit(EXIT_TOOL_ERROR);
+            }
+            if all_diagnostics
+                .iter()
+                .any(|d| matches!(d.severity, Severity::Error | Severity::Warning))
             {
-                std::process::exit(1);
+                std::process::exit(EXIT_LINT_ISSUES);
             }
         }
         Commands::Score { path, dictionary } => {
@@ -364,9 +396,10 @@ fn main() -> Result<()> {
             if !styles.broken_rules.is_empty() {
                 // The printed grade leaves out whatever the broken rule(s)
                 // would have found, so treat it the same as `check` already
-                // does: a broken custom rule is a failure, not a quiet
-                // partial result (round-5 bug-bash Sourcery follow-up).
-                std::process::exit(1);
+                // does: a broken custom rule is a tool/config failure
+                // (round-5 bug-bash Sourcery follow-up), not a quiet
+                // partial result, and not an ordinary lint finding (#9).
+                std::process::exit(EXIT_TOOL_ERROR);
             }
         }
         Commands::Init => {
