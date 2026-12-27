@@ -29,6 +29,15 @@
  {
   "file": "fixtures/bad_corporate.md",
   "line": 3,
+  "column": 55,
+  "check": "Zinsser.Puffery",
+  "match": "core competencies",
+  "severity": "warning",
+  "message": "Avoid empty corporate/AI puffery: 'core competencies'. Use concrete specifics."
+ },
+ {
+  "file": "fixtures/bad_corporate.md",
+  "line": 3,
   "column": 74,
   "check": "Zinsser.Clutter",
   "match": "Due to the fact that",
@@ -182,6 +191,15 @@
  {
   "file": "fixtures/slop.md",
   "line": 3,
+  "column": 90,
+  "check": "Zinsser.Puffery",
+  "match": "core competencies",
+  "severity": "warning",
+  "message": "Avoid empty corporate/AI puffery: 'core competencies'. Use concrete specifics."
+ },
+ {
+  "file": "fixtures/slop.md",
+  "line": 3,
   "column": 184,
   "check": "Zinsser.AI_Tells",
   "match": "delve",
@@ -295,6 +313,15 @@
   "match": "poised to",
   "severity": "suggestion",
   "message": "AI/LLM phrasing detected ('poised to'). Rewrite with direct, concrete language."
+ },
+ {
+  "file": "fixtures/slop.md",
+  "line": 7,
+  "column": 169,
+  "check": "Zinsser.Puffery",
+  "match": "catalyze",
+  "severity": "warning",
+  "message": "Avoid empty corporate/AI puffery: 'catalyze'. Use concrete specifics."
  },
  {
   "file": "tests/style_corpus/mixed.md",
