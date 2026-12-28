@@ -7,6 +7,11 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
+# dist's own generator has no per-job permissions knob (only `github-custom-job-permissions`,
+# which scopes custom publish/plan jobs, not dist's built-in plan/build/host/announce jobs), so
+# release.yml's job-scoped `permissions:` block is a hand-maintained addition `dist plan`'s
+# drift check would otherwise flag as out of date on every run. See #24.
+allow-dirty = ["ci"]
 # The installers to generate for each app
 installers = ["shell"]
 # Target platforms to build apps for (Rust target-triple syntax)
@@ -17,3 +22,11 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# Pin the GitHub Actions dist's generator itself uses to commit SHAs instead of mutable tags.
+# Kept in sync with the SHAs actually committed in release.yml; re-run `dist generate --allow-dirty=ci`
+# after bumping any of these to regenerate release.yml from this config.
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803" # v6
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8
